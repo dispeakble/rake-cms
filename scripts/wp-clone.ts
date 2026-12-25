@@ -15,6 +15,8 @@ import { createPostCommand } from "./commands/create-post";
 import { importWpCommand } from "./commands/import-wp";
 import { themeActivateCommand } from "./commands/theme-activate";
 import { rapidDeployCommand } from "./commands/rapid-deploy";
+import { wpAiFinalBuildCommand } from "./commands/wp-ai-final-build";
+import { wpAiPhase2ApacheCommand } from "./commands/wp-ai-phase2-apache";
 import pkg from "../package.json";
 
 const program = new Command();
@@ -29,5 +31,7 @@ program.addCommand(createPostCommand);
 program.addCommand(importWpCommand);
 program.addCommand(themeActivateCommand);
 program.addCommand(rapidDeployCommand);
+program.addCommand(wpAiFinalBuildCommand);
+program.addCommand(wpAiPhase2ApacheCommand);
 
 program.parse();

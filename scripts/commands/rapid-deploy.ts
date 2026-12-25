@@ -41,6 +41,11 @@ export const rapidDeployCommand = new Command("rapid:deploy")
   .option("--no-build", "Skip build step")
   .option("--no-seed", "Skip seeding content to CMS")
   .option("--no-crawl-test", "Skip post-run Playwright crawl validation")
+  .option("--wp-ai-final-build", "When GENERATOR_OUTPUT=wordpress, auto-run local WP AI bridge final build after theme generation")
+  .option("--wp-phase2-apache", "When GENERATOR_OUTPUT=wordpress, apply Phase 2 directly to an Apache WordPress path (no containers)")
+  .option("--wp-apache-path <path>", "Target Apache WordPress root path (required with --wp-phase2-apache)")
+  .option("--wp-url <url>", "Optional URL to set as home/siteurl during Apache Phase 2 apply")
+  .option("--wp-use-sudo", "Use sudo -n for Apache Phase 2 filesystem/wp-cli operations")
   .option("--dry-run", "Show what would be done without writing anything")
   .action(async (options) => {
     intro("🚀 Rake CMS — Rapid Deploy (Multi-Tenant)");
@@ -103,6 +108,8 @@ export const rapidDeployCommand = new Command("rapid:deploy")
     const slug = slugify(rawName);
     const subdomain = `${slug}.alexawebservers.com`;
     const outputDir = process.cwd();
+    const generatorOutput = process.env.GENERATOR_OUTPUT || "nextjs";
+    const isWordPressOutput = generatorOutput === "wordpress";
 
     console.log("\n  📋 Site Info:");
     console.log(`     Name: ${rawName}`);
@@ -310,6 +317,51 @@ export const rapidDeployCommand = new Command("rapid:deploy")
       themeSpinner.stop(`✨ Theme generated: ${themeConfig.name} (${themeConfig.businessType})`);
     } catch (error) {
       themeSpinner.stop(`❌ Theme generation failed: ${(error as Error).message}`);
+    }
+
+    // Phase 4b: Optional WordPress post-generation actions
+    if (isWordPressOutput && !options.dryRun && (options.wpAiFinalBuild || options.wpPhase2Apache)) {
+      console.log("\n" + "=".repeat(50));
+      console.log("  PHASE 4b: WordPress Post-Generation");
+      console.log("=".repeat(50));
+
+      if (options.wpPhase2Apache) {
+        if (!options.wpApachePath) {
+          console.log("   ⚠️  --wp-apache-path is required with --wp-phase2-apache");
+        } else {
+          const wpAiSpinner = spinner();
+          wpAiSpinner.start("Running wp:ai-phase2-apache...");
+          try {
+            const sudoFlag = options.wpUseSudo ? " --use-sudo" : "";
+            const wpUrlFlag = options.wpUrl ? ` --wp-url '${String(options.wpUrl).replace(/'/g, `'"'"'`)}'` : "";
+            const cmd = `npx tsx -r dotenv/config scripts/wp-clone.ts wp:ai-phase2-apache --slug ${slug} --wp-path '${String(options.wpApachePath).replace(/'/g, `'"'"'`)}'${wpUrlFlag}${sudoFlag}`;
+            const out = execSync(cmd, { encoding: "utf-8", cwd: outputDir, timeout: 180000 });
+            wpAiSpinner.stop("✅ Apache WordPress Phase 2 applied");
+            const lastLines = out.trim().split("\n").slice(-12).join("\n");
+            console.log(`   ${lastLines}`);
+          } catch (error: any) {
+            wpAiSpinner.stop(`⚠️  Apache Phase 2 failed: ${(error as Error).message}`);
+            const details = `${error?.stdout || ""}${error?.stderr || ""}`.trim();
+            if (details) console.log(details.split("\n").slice(-18).join("\n"));
+          }
+        }
+      }
+
+      if (options.wpAiFinalBuild) {
+        const wpAiSpinner = spinner();
+        wpAiSpinner.start("Running wp:ai-final-build...");
+        try {
+          const cmd = `npx tsx -r dotenv/config scripts/wp-clone.ts wp:ai-final-build --slug ${slug}`;
+          const out = execSync(cmd, { encoding: "utf-8", cwd: outputDir, timeout: 180000 });
+          wpAiSpinner.stop("✅ WordPress AI final build complete");
+          const lastLines = out.trim().split("\n").slice(-8).join("\n");
+          console.log(`   ${lastLines}`);
+        } catch (error: any) {
+          wpAiSpinner.stop(`⚠️  WordPress AI final build failed: ${(error as Error).message}`);
+          const details = `${error?.stdout || ""}${error?.stderr || ""}`.trim();
+          if (details) console.log(details.split("\n").slice(-12).join("\n"));
+        }
+      }
     }
 
     // Phase 5: Seed CMS

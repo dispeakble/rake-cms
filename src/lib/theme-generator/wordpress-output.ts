@@ -68,6 +68,7 @@ export async function generateWordPressTheme(
   const finalSlug = slug.length < 3
     ? name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
     : slug;
+  const port = getPortForSlug(finalSlug);
   const siteDir = path.join(outputDir, "generated-sites", finalSlug);
   const themeDir = path.join(siteDir, "wp-theme");
   await fs.mkdir(themeDir, { recursive: true });
@@ -191,9 +192,11 @@ export async function generateWordPressTheme(
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")
     .replace(/-+/g, "-");
-  const dockerCompose = buildDockerCompose(name, domain, themeDir);
+  const dockerCompose = buildDockerCompose(name, finalSlug, themeDir);
   await fs.writeFile(path.join(composeDir, "docker-compose.yml"), dockerCompose, "utf-8");
   console.log(`   ✓ Wrote: wp-docker/docker-compose.yml`);
+
+  await writeAiGenerationStack(siteDir, finalSlug, port, name);
 
   console.log(`\n📦 WordPress theme generated for "${name}"`);
   console.log(`   Theme: ${themeDir}`);
@@ -1680,15 +1683,7 @@ input:hover, textarea:hover {
 
 // ═══════════ Docker Compose builder ─────────────────────────────────
 
-function buildDockerCompose(name: string, domain: string, themeDir: string): string {
-  // Derive the filesystem/slug name (strips possessive 's) for port/DB naming
-  const slug = name
-    .toLowerCase()
-    .replace(/'s\b/g, "")
-    .replace(/'/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "")
-    .replace(/-+/g, "-");
+function buildDockerCompose(name: string, slug: string, themeDir: string): string {
   const port = getPortForSlug(slug);
   const mysqlDb = `rake_cms_wp_${slug.replace(/-/g, '_')}`;
   return `version: '3.8'
@@ -1725,13 +1720,26 @@ services:
       WORDPRESS_DB_USER: wp_user
       WORDPRESS_DB_PASSWORD: wp_password
       WORDPRESS_DB_NAME: ${mysqlDb}
+      RAKE_AI_DRIVER: \${RAKE_AI_DRIVER:-ai_engine}
+      RAKE_AI_MODEL: \${RAKE_AI_MODEL:-deepseek-chat}
+      RAKE_AI_BASE_URL: \${RAKE_AI_BASE_URL:-https://api.deepseek.com/v1}
+      DEEPSEEK_API_KEY: \${DEEPSEEK_API_KEY:-}
+      OPENAI_API_KEY: \${OPENAI_API_KEY:-}
+      RAKE_BRIDGE_TOKEN: \${RAKE_BRIDGE_TOKEN:-}
       WORDPRESS_CONFIG_EXTRA: |
+        if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && strpos($$_SERVER['HTTP_X_FORWARDED_PROTO'], 'https') !== false) {
+          $$_SERVER['HTTPS'] = 'on';
+          $$_SERVER['SERVER_PORT'] = 443;
+        }
         define('WP_AUTO_UPDATE_CORE', false);
         define('DISALLOW_FILE_EDIT', true);
-        define('WP_HOME', 'https://${domain}.alexawebservers.com');
-        define('WP_SITEURL', 'https://${domain}.alexawebservers.com');
+        define('WP_HOME', getenv('WP_HOME') ?: 'http://127.0.0.1:${port}');
+        define('WP_SITEURL', getenv('WP_SITEURL') ?: 'http://127.0.0.1:${port}');
     volumes:
       - wp_data:/var/www/html
+      - ../wp-theme:/var/www/html/wp-content/themes/rake-generated-theme:ro
+      - ../wp-plugins/rake-ai-bridge:/var/www/html/wp-content/plugins/rake-ai-bridge:ro
+      - ../wp-plugins/rake-ai-provider-deepseek:/var/www/html/wp-content/plugins/rake-ai-provider-deepseek:ro
     networks:
       - wp_network
 
@@ -1742,6 +1750,396 @@ volumes:
 networks:
   wp_network:
 `;
+}
+
+async function writeAiGenerationStack(siteDir: string, slug: string, port: number, businessName: string): Promise<void> {
+  const pluginsDir = path.join(siteDir, "wp-plugins");
+  const bridgeDir = path.join(pluginsDir, "rake-ai-bridge");
+  const deepSeekProviderDir = path.join(pluginsDir, "rake-ai-provider-deepseek");
+
+  await fs.mkdir(bridgeDir, { recursive: true });
+  await fs.mkdir(deepSeekProviderDir, { recursive: true });
+
+  await fs.writeFile(path.join(bridgeDir, "rake-ai-bridge.php"), buildRakeAiBridgePlugin(), "utf-8");
+  await fs.writeFile(path.join(bridgeDir, "README.md"), buildRakeAiBridgeReadme(), "utf-8");
+
+  await fs.writeFile(path.join(deepSeekProviderDir, "rake-ai-provider-deepseek.php"), buildDeepSeekProviderPlugin(), "utf-8");
+  await fs.writeFile(path.join(deepSeekProviderDir, "README.md"), buildDeepSeekProviderReadme(), "utf-8");
+
+  const envExample = `# AI stack env for WordPress generated site (${slug})\n# Copy to wp-docker/.env and fill values\nRAKE_AI_DRIVER=ai_engine\nRAKE_AI_MODEL=deepseek-chat\nRAKE_AI_BASE_URL=https://api.deepseek.com/v1\nDEEPSEEK_API_KEY=\nOPENAI_API_KEY=\nRAKE_BRIDGE_TOKEN=\nWP_HOME=http://127.0.0.1:${port}\nWP_SITEURL=http://127.0.0.1:${port}\n`;
+
+  await fs.writeFile(path.join(siteDir, "wp-docker", ".env.example"), envExample, "utf-8");
+  await fs.writeFile(path.join(siteDir, "AI-SETUP.md"), buildAiSetupReadme(slug, port, businessName), "utf-8");
+
+  console.log("   ✓ Wrote: wp-plugins/rake-ai-bridge/*");
+  console.log("   ✓ Wrote: wp-plugins/rake-ai-provider-deepseek/*");
+  console.log("   ✓ Wrote: wp-docker/.env.example");
+  console.log("   ✓ Wrote: AI-SETUP.md");
+}
+
+function buildRakeAiBridgePlugin(): string {
+  return `<?php
+/**
+ * Plugin Name: Rake AI Bridge
+ * Description: REST bridge for RAKE CMS scrape payload -> AI generation -> WordPress pages.
+ * Version: 0.1.0
+ * Author: Rake CMS
+ */
+
+if (!defined('ABSPATH')) {
+  exit;
+}
+
+function rake_ai_bridge_env($key, $default = '') {
+  $val = getenv($key);
+  return ($val === false || $val === '') ? $default : $val;
+}
+
+function rake_ai_bridge_is_authorized(\WP_REST_Request $request) {
+  $token = rake_ai_bridge_env('RAKE_BRIDGE_TOKEN', '');
+  if (!empty($token)) {
+    $provided = (string) $request->get_header('x-rake-token');
+    return hash_equals($token, $provided);
+  }
+  return current_user_can('manage_options');
+}
+
+add_action('rest_api_init', function () {
+  register_rest_route('rake/v1', '/generate-site', [
+    'methods' => 'POST',
+    'permission_callback' => 'rake_ai_bridge_is_authorized',
+    'callback' => 'rake_ai_bridge_generate_site',
+  ]);
+});
+
+function rake_ai_bridge_generate_site(\WP_REST_Request $request) {
+  $payload = $request->get_json_params();
+  if (!is_array($payload)) {
+    return new \WP_REST_Response(['ok' => false, 'error' => 'invalid_json'], 400);
+  }
+
+  $site = isset($payload['site']) && is_array($payload['site']) ? $payload['site'] : [];
+  $pages = isset($payload['pages']) && is_array($payload['pages']) ? $payload['pages'] : [];
+  $sections = isset($payload['sections']) && is_array($payload['sections']) ? $payload['sections'] : [];
+  $facts = isset($payload['facts']) && is_array($payload['facts']) ? $payload['facts'] : [];
+
+  $prompt = rake_ai_bridge_build_prompt($site, $pages, $sections, $facts);
+  $aiResult = rake_ai_bridge_generate_content($prompt);
+  $fallback = false;
+  $fallbackReason = '';
+
+  if (is_wp_error($aiResult)) {
+    $code = (string) $aiResult->get_error_code();
+    if (in_array($code, ['missing_api_key', 'ai_engine_unavailable', 'empty_ai_response'], true)) {
+      $fallback = true;
+      $fallbackReason = $code;
+      $normalized = ['pages' => $pages];
+    } else {
+      return new \WP_REST_Response(['ok' => false, 'error' => $aiResult->get_error_message(), 'errorCode' => $code], 502);
+    }
+  } else {
+    $normalized = rake_ai_bridge_normalize_output($aiResult, $site, $pages, $facts);
+  }
+
+  $applied = rake_ai_bridge_apply_pages($normalized);
+
+  return new \WP_REST_Response([
+    'ok' => true,
+    'driver' => rake_ai_bridge_env('RAKE_AI_DRIVER', 'ai_engine'),
+    'model' => rake_ai_bridge_env('RAKE_AI_MODEL', 'deepseek-chat'),
+    'fallback' => $fallback,
+    'fallbackReason' => $fallbackReason,
+    'pageCount' => count($applied),
+    'pages' => $applied,
+  ], 200);
+}
+
+function rake_ai_bridge_build_prompt(array $site, array $pages, array $sections, array $facts): string {
+  $siteJson = wp_json_encode($site, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+  $pagesJson = wp_json_encode($pages, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+  $sectionsJson = wp_json_encode($sections, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+  $factsJson = wp_json_encode($facts, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+  return "You are generating WordPress page content from a structured scrape.\n"
+    . "Rules:\n"
+    . "1) Preserve factual data exactly (contacts, address, hours, map URL, legal names).\n"
+    . "2) Improve style and readability only.\n"
+    . "3) Return strict JSON with key pages[] where each item has slug,title,html,status.\n\n"
+    . "SITE:\n" . $siteJson . "\n\n"
+    . "PAGES:\n" . $pagesJson . "\n\n"
+    . "SECTIONS:\n" . $sectionsJson . "\n\n"
+    . "FACTS:\n" . $factsJson . "\n";
+}
+
+function rake_ai_bridge_generate_content(string $prompt) {
+  $driver = rake_ai_bridge_env('RAKE_AI_DRIVER', 'ai_engine');
+  if ($driver === 'ai_engine') {
+    $engine = rake_ai_bridge_try_ai_engine($prompt);
+    if (!is_wp_error($engine)) {
+      return $engine;
+    }
+  }
+  return rake_ai_bridge_openai_compatible($prompt);
+}
+
+function rake_ai_bridge_try_ai_engine(string $prompt) {
+  if (function_exists('mwai_ai_query')) {
+    $model = rake_ai_bridge_env('RAKE_AI_MODEL', 'deepseek-chat');
+    $result = @mwai_ai_query($prompt, ['model' => $model, 'temperature' => 0.3]);
+    if (is_string($result) && $result !== '') {
+      return $result;
+    }
+    if (is_array($result) && isset($result['reply']) && is_string($result['reply'])) {
+      return $result['reply'];
+    }
+  }
+  return new \WP_Error('ai_engine_unavailable', 'AI Engine function not available');
+}
+
+function rake_ai_bridge_openai_compatible(string $prompt) {
+  $baseUrl = rtrim(rake_ai_bridge_env('RAKE_AI_BASE_URL', 'https://api.deepseek.com/v1'), '/');
+  $apiKey = rake_ai_bridge_env('DEEPSEEK_API_KEY', rake_ai_bridge_env('OPENAI_API_KEY', ''));
+  if ($apiKey === '') {
+    return new \WP_Error('missing_api_key', 'Set DEEPSEEK_API_KEY or OPENAI_API_KEY');
+  }
+
+  $body = [
+    'model' => rake_ai_bridge_env('RAKE_AI_MODEL', 'deepseek-chat'),
+    'temperature' => 0.3,
+    'messages' => [
+      ['role' => 'system', 'content' => 'Return JSON only.'],
+      ['role' => 'user', 'content' => $prompt],
+    ],
+  ];
+
+  $response = wp_remote_post($baseUrl . '/chat/completions', [
+    'headers' => [
+      'Authorization' => 'Bearer ' . $apiKey,
+      'Content-Type' => 'application/json',
+    ],
+    'body' => wp_json_encode($body),
+    'timeout' => 90,
+  ]);
+
+  if (is_wp_error($response)) {
+    return $response;
+  }
+
+  $json = json_decode((string) wp_remote_retrieve_body($response), true);
+  $content = $json['choices'][0]['message']['content'] ?? '';
+  if (!is_string($content) || $content === '') {
+    return new \WP_Error('empty_ai_response', 'LLM returned empty content');
+  }
+  return $content;
+}
+
+function rake_ai_bridge_normalize_output(string $raw, array $site, array $pages, array $facts): array {
+  $trim = trim($raw);
+  if (str_starts_with($trim, '\`\`\`')) {
+    $trim = preg_replace('/^\`\`\`[a-zA-Z0-9]*\\s*/', '', $trim);
+    $trim = preg_replace('/\`\`\`$/', '', $trim);
+    $trim = trim((string) $trim);
+  }
+
+  $decoded = json_decode($trim, true);
+  if (!is_array($decoded) || !isset($decoded['pages']) || !is_array($decoded['pages'])) {
+    $decoded = ['pages' => $pages];
+  }
+
+  $phone = isset($facts['phone']) ? (string) $facts['phone'] : '';
+  $email = isset($facts['email']) ? (string) $facts['email'] : '';
+  $address = isset($facts['address']) ? (string) $facts['address'] : '';
+
+  foreach ($decoded['pages'] as &$page) {
+    if (!isset($page['status'])) {
+      $page['status'] = 'draft';
+    }
+    $html = isset($page['html']) && is_string($page['html']) ? $page['html'] : '';
+    if ($phone !== '' && !str_contains($html, $phone)) {
+      $html .= '<p><strong>Phone:</strong> ' . esc_html($phone) . '</p>';
+    }
+    if ($email !== '' && !str_contains($html, $email)) {
+      $html .= '<p><strong>Email:</strong> ' . esc_html($email) . '</p>';
+    }
+    if ($address !== '' && !str_contains($html, $address)) {
+      $html .= '<p><strong>Address:</strong> ' . esc_html($address) . '</p>';
+    }
+    $page['html'] = $html;
+  }
+
+  return $decoded;
+}
+
+function rake_ai_bridge_apply_pages(array $normalized): array {
+  $applied = [];
+  $pages = $normalized['pages'] ?? [];
+
+  foreach ($pages as $page) {
+    if (!is_array($page)) {
+      continue;
+    }
+    $slug = sanitize_title((string) ($page['slug'] ?? 'page-' . wp_generate_password(6, false)));
+    $title = sanitize_text_field((string) ($page['title'] ?? ucfirst(str_replace('-', ' ', $slug))));
+    $html = wp_kses_post((string) ($page['html'] ?? ''));
+    $status = in_array(($page['status'] ?? 'draft'), ['publish', 'draft', 'pending'], true) ? $page['status'] : 'draft';
+
+    $existing = get_page_by_path($slug, OBJECT, 'page');
+    $postArr = [
+      'post_title' => $title,
+      'post_name' => $slug,
+      'post_type' => 'page',
+      'post_status' => $status,
+      'post_content' => $html,
+    ];
+
+    if ($existing instanceof \WP_Post) {
+      $postArr['ID'] = (int) $existing->ID;
+      $postId = wp_update_post($postArr, true);
+      $action = 'updated';
+    } else {
+      $postId = wp_insert_post($postArr, true);
+      $action = 'created';
+    }
+
+    if (is_wp_error($postId)) {
+      $applied[] = ['slug' => $slug, 'ok' => false, 'error' => $postId->get_error_message()];
+      continue;
+    }
+
+    $applied[] = ['slug' => $slug, 'id' => (int) $postId, 'ok' => true, 'action' => $action, 'status' => $status];
+  }
+
+  return $applied;
+}
+`;
+}
+
+function buildDeepSeekProviderPlugin(): string {
+  return `<?php
+/**
+ * Plugin Name: Rake AI Provider for DeepSeek
+ * Description: Registers a DeepSeek provider into the WordPress AI connector ecosystem.
+ * Version: 0.1.0
+ * Author: Rake CMS
+ */
+
+if (!defined('ABSPATH')) {
+  exit;
+}
+
+add_action('init', function () {
+  if (!class_exists('WordPress\\AiClient\\AiClient')) {
+    return;
+  }
+
+  if (!class_exists('WordPress\\OpenAiAiProvider\\Provider\\OpenAiProvider')) {
+    return;
+  }
+
+  if (!class_exists('Rake\\DeepSeekProvider\\DeepSeekProvider')) {
+    class_alias('WordPress\\OpenAiAiProvider\\Provider\\OpenAiProvider', 'Rake\\DeepSeekProvider\\DeepSeekProviderParent');
+
+    class Rake_DeepSeekProvider extends Rake\\DeepSeekProvider\\DeepSeekProviderParent {
+      protected static function baseUrl(): string {
+        $url = getenv('RAKE_AI_BASE_URL');
+        if (!$url) {
+          $url = 'https://api.deepseek.com/v1';
+        }
+        return rtrim((string) $url, '/');
+      }
+    }
+
+    class_alias('Rake_DeepSeekProvider', 'Rake\\DeepSeekProvider\\DeepSeekProvider');
+  }
+
+  $clientClass = 'WordPress\\AiClient\\AiClient';
+  $registry = $clientClass::defaultRegistry();
+  if ($registry->hasProvider('Rake\\DeepSeekProvider\\DeepSeekProvider')) {
+    return;
+  }
+
+  $registry->registerProvider('Rake\\DeepSeekProvider\\DeepSeekProvider');
+}, 9);
+`;
+}
+
+function buildRakeAiBridgeReadme(): string {
+  return [
+    "# Rake AI Bridge (Phase 1)",
+    "",
+    "This plugin exposes:",
+    "- POST /wp-json/rake/v1/generate-site",
+    "- payload in, pages out (create/update)",
+    "- AI Engine first, OpenAI-compatible fallback (DeepSeek endpoint by default)",
+    "",
+    "## Env vars",
+    "- RAKE_AI_DRIVER=ai_engine|direct_openai_compat",
+    "- RAKE_AI_MODEL=deepseek-chat",
+    "- RAKE_AI_BASE_URL=https://api.deepseek.com/v1",
+    "- DEEPSEEK_API_KEY=...",
+    "- RAKE_BRIDGE_TOKEN=... (optional)",
+    "",
+    "## Request auth",
+    "- If RAKE_BRIDGE_TOKEN is set: pass header X-Rake-Token",
+    "- Otherwise: WordPress admin session (manage_options)",
+    "",
+  ].join("\n");
+}
+
+function buildDeepSeekProviderReadme(): string {
+  return [
+    "# Rake AI Provider for DeepSeek (Phase 2)",
+    "",
+    "Productized migration path to the WordPress AI connector ecosystem.",
+    "",
+    "## Requirements",
+    "- WordPress AI connector plugin (WordPress/ai)",
+    "- AI Provider for OpenAI plugin (WordPress/ai-provider-for-openai)",
+    "",
+    "This plugin registers a DeepSeek provider class by extending the OpenAI provider and changing base URL through env:",
+    "- RAKE_AI_BASE_URL=https://api.deepseek.com/v1",
+    "",
+    "Use this in phase 2 after phase 1 is stable.",
+    "",
+  ].join("\n");
+}
+
+function buildAiSetupReadme(slug: string, port: number, businessName: string): string {
+  return [
+    `# AI Setup for ${businessName}`,
+    "",
+    "## Phase 1 — Fast POC (AI Engine + DeepSeek)",
+    "",
+    "1. Copy env: cp .env.example .env (inside wp-docker/)",
+    "2. Fill DEEPSEEK_API_KEY and optionally RAKE_BRIDGE_TOKEN.",
+    "3. Start stack: docker compose --env-file .env up -d",
+    "4. Install plugins inside WordPress:",
+    "   - AI Engine (from WordPress.org)",
+    "   - Rake AI Bridge (local mounted plugin)",
+    "5. Activate plugins: wp plugin activate rake-ai-bridge",
+    `6. Call endpoint: POST https://${slug}.alexawebservers.com/wp-json/rake/v1/generate-site`,
+    "",
+    "## Phase 2 — Apache WordPress (no containers)",
+    "",
+    "Preferred workflow: scrape + aggregate in Rake, deploy/update Apache WordPress directly, iterate in place, commit/push, dockerize later.",
+    "",
+    "1. Ensure target WordPress exists under Apache (wp-config.php present).",
+    "2. Apply generated artifacts:",
+    `   npm run cli wp:ai-phase2-apache -- --slug ${slug} --wp-path /path/to/apache/wordpress --wp-url https://${slug}.alexawebservers.com --use-sudo`,
+    "3. This syncs:",
+    "   - wp-theme -> wp-content/themes/rake-generated-theme",
+    "   - rake-ai-bridge -> wp-content/plugins/rake-ai-bridge",
+    "   - rake-ai-provider-deepseek -> wp-content/plugins/rake-ai-provider-deepseek",
+    "4. It activates theme/plugins and installs connector plugins:",
+    "   - ai-services",
+    "   - ai-provider-for-openai",
+    "5. Iterate directly in WordPress (no redeploy needed for each fix).",
+    "6. Commit and push when stable.",
+    "",
+    "## Local URL (container fallback path)",
+    `- http://127.0.0.1:${port}`,
+    "",
+  ].join("\n");
 }
 
 // ═══════════ Theme JavaScript ─────────────────────────────────────────
