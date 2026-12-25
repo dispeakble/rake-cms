@@ -45,9 +45,11 @@ async function main() {
     await searchBusinessWithBrave(siteRecord.name);
   } catch { /* ok */ }
 
+  const businessType = (siteRecord.businessType || "other") as BusinessType;
+
   // Scrape photos
   try {
-    photos = await scrapePhotos(site, business, (siteRecord.businessType as BusinessType) || "other", siteRecord.name);
+    photos = await scrapePhotos(site, business, businessType, siteRecord.name);
   } catch (e) {
     console.log(`   ⚠️  Photos: ${(e as Error).message}`);
   }
@@ -59,7 +61,7 @@ async function main() {
     process.cwd(),
     photos as any,
     [],
-    (siteRecord.businessType as BusinessType) || undefined,
+    businessType,
   );
   console.log(`\n✅ Theme config: ${config.name} (primary=${config.primaryColor})`);
 }
